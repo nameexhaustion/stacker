@@ -1,8 +1,10 @@
+use crate::{current_stack_ptr, StackOrigin};
 use libc::c_void;
+use std::cell::Cell;
 use std::io;
 use std::ptr;
 use windows_sys::core::BOOL;
-use windows_sys::Win32::System::Memory::VirtualQuery;
+use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
 use windows_sys::Win32::System::Threading::{
     ConvertFiberToThread, ConvertThreadToFiber, CreateFiber, DeleteFiber, IsThreadAFiber,
     SetThreadStackGuarantee, SwitchToFiber,
@@ -13,12 +15,102 @@ use windows_sys::Win32::System::Threading::{
 #[link(name = "stacker")]
 extern "C" {
     fn __stacker_get_current_fiber() -> *mut c_void;
+    fn __stacker_is_on_thread_stack(sp: *const c_void) -> BOOL;
+}
+
+#[derive(Clone, Copy)]
+struct StackBounds {
+    low: usize,
+    high: usize,
+}
+
+impl StackBounds {
+    fn contains(self, sp: usize) -> bool {
+        (self.low..self.high).contains(&sp)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ActiveFiber {
+    handle: *mut c_void,
+    bounds: StackBounds,
+    known_ancestry: bool,
+}
+
+thread_local! {
+    static NATIVE_BOUNDS: Cell<Option<StackBounds>> = const { Cell::new(None) };
+    static ACTIVE_FIBER: Cell<Option<ActiveFiber>> = const { Cell::new(None) };
+}
+
+fn current_fiber() -> Option<*mut c_void> {
+    unsafe {
+        if IsThreadAFiber() == 0 {
+            None
+        } else {
+            Some(__stacker_get_current_fiber())
+        }
+    }
+}
+
+fn matching_fiber(handle: *mut c_void, sp: usize) -> Option<ActiveFiber> {
+    ACTIVE_FIBER
+        .with(Cell::get)
+        .filter(|fiber| fiber.handle == handle && fiber.bounds.contains(sp))
+}
+
+fn on_thread_stack(sp: usize) -> bool {
+    unsafe { __stacker_is_on_thread_stack(sp as *const c_void) != 0 }
+}
+
+fn classify_stack(fiber: Option<*mut c_void>, sp: usize) -> StackOrigin {
+    match fiber {
+        Some(handle) => match matching_fiber(handle, sp) {
+            Some(ActiveFiber {
+                bounds: StackBounds { low, high },
+                known_ancestry: true,
+                ..
+            }) => StackOrigin::Grown { low, high },
+            _ => StackOrigin::Unknown,
+        },
+        None if on_thread_stack(sp) => StackOrigin::Native,
+        None => StackOrigin::Unknown,
+    }
+}
+
+pub(crate) fn stack_origin() -> StackOrigin {
+    classify_stack(current_fiber(), current_stack_ptr())
+}
+
+pub(crate) fn remaining_stack() -> Option<usize> {
+    let sp = current_stack_ptr();
+    let bounds = if let Some(handle) = current_fiber() {
+        match matching_fiber(handle, sp) {
+            Some(fiber) => fiber.bounds,
+            // A foreign fiber can be destroyed and its handle reused.
+            None if on_thread_stack(sp) => query_stack_bounds(sp)?,
+            None => return None,
+        }
+    } else {
+        if !on_thread_stack(sp) {
+            return None;
+        }
+        NATIVE_BOUNDS.with(|cache| {
+            if let Some(bounds) = cache.get().filter(|bounds| bounds.contains(sp)) {
+                return Some(bounds);
+            }
+            let bounds = query_stack_bounds(sp);
+            cache.set(bounds);
+            bounds
+        })?
+    };
+    Some(sp.saturating_sub(bounds.low))
 }
 
 struct FiberInfo<F> {
     callback: std::mem::MaybeUninit<F>,
     panic: Option<Box<dyn std::any::Any + Send + 'static>>,
     parent_fiber: *mut c_void,
+    known_ancestry: bool,
 }
 
 unsafe extern "system" fn fiber_proc<F: FnOnce()>(data: *mut c_void) {
@@ -26,13 +118,17 @@ unsafe extern "system" fn fiber_proc<F: FnOnce()>(data: *mut c_void) {
     // instance of `FiberInfo`. We will set-up the "runtime" for the callback and execute
     // it.
     let data = &mut *(data as *mut FiberInfo<F>);
-    let old_stack_limit = crate::get_stack_limit();
-    crate::set_stack_limit(guess_os_stack_limit());
+    let active_fiber = query_stack_bounds(current_stack_ptr()).map(|bounds| ActiveFiber {
+        handle: __stacker_get_current_fiber(),
+        bounds,
+        known_ancestry: data.known_ancestry,
+    });
+    let old_active_fiber = ACTIVE_FIBER.with(|active| active.replace(active_fiber));
     let callback = data.callback.as_ptr();
     data.panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback.read())).err();
 
-    // Restore to the previous Fiber
-    crate::set_stack_limit(old_stack_limit);
+    // Restore the previous fiber record.
+    ACTIVE_FIBER.with(|active| active.set(old_active_fiber));
     SwitchToFiber(data.parent_fiber);
 }
 
@@ -41,24 +137,15 @@ pub fn _grow(stack_size: usize, callback: &mut dyn FnMut()) {
     // same thread on Windows. So in order to extend the stack we create fiber and switch
     // to it so we can use it's stack. After running `callback` within our fiber, we switch
     // back to the current stack and destroy the fiber and its associated stack.
+    let parent_fiber = current_fiber();
+    let known_ancestry = classify_stack(parent_fiber, current_stack_ptr()) != StackOrigin::Unknown;
     unsafe {
-        let was_fiber = IsThreadAFiber() == 1 as BOOL;
         let mut data = FiberInfo {
             callback: std::mem::MaybeUninit::new(callback),
             panic: None,
-            parent_fiber: {
-                if was_fiber {
-                    // Get a handle to the current fiber. We need to use a C implementation
-                    // for this as GetCurrentFiber is an header only function.
-                    __stacker_get_current_fiber()
-                } else {
-                    // Convert the current thread to a fiber, so we are able to switch back
-                    // to the current stack. Threads coverted to fibers still act like
-                    // regular threads, but they have associated fiber data. We later
-                    // convert it back to a regular thread and free the fiber data.
-                    ConvertThreadToFiber(ptr::null_mut())
-                }
-            },
+            known_ancestry,
+            // Convert a native thread so SwitchToFiber can restore its stack.
+            parent_fiber: parent_fiber.unwrap_or_else(|| ConvertThreadToFiber(ptr::null_mut())),
         };
 
         if data.parent_fiber.is_null() {
@@ -69,27 +156,28 @@ pub fn _grow(stack_size: usize, callback: &mut dyn FnMut()) {
         }
 
         let fiber = CreateFiber(
-            stack_size as usize,
+            stack_size,
             Some(fiber_proc::<&mut dyn FnMut()>),
             &mut data as *mut FiberInfo<&mut dyn FnMut()> as *mut _,
         );
-        if fiber.is_null() {
-            panic!("unable to allocate fiber: {}", io::Error::last_os_error());
-        }
+        let allocation_error = if fiber.is_null() {
+            Some(io::Error::last_os_error())
+        } else {
+            // Run the callback on the new fiber and delete it after switching back.
+            SwitchToFiber(fiber);
+            DeleteFiber(fiber);
+            None
+        };
 
-        // Switch to the fiber we created. This changes stacks and starts executing
-        // fiber_proc on it. fiber_proc will run `callback` and then switch back to run the
-        // next statement.
-        SwitchToFiber(fiber);
-        DeleteFiber(fiber);
-
-        // Clean-up.
-        if !was_fiber && ConvertFiberToThread() == 0 {
-            // FIXME: Perhaps should not panic here?
+        if parent_fiber.is_none() && ConvertFiberToThread() == 0 {
             panic!(
                 "unable to convert back to thread: {}",
                 io::Error::last_os_error()
             );
+        }
+
+        if let Some(error) = allocation_error {
+            panic!("unable to allocate fiber: {}", error);
         }
 
         if let Some(p) = data.panic {
@@ -119,24 +207,22 @@ fn get_thread_stack_guarantee() -> Option<usize> {
             return None;
         }
     };
-    Some(std::cmp::max(stack_guarantee, min_guarantee) as usize + 0x1000)
+    (std::cmp::max(stack_guarantee, min_guarantee) as usize).checked_add(0x1000)
 }
 
-#[inline(always)]
-pub unsafe fn guess_os_stack_limit() -> Option<usize> {
-    // Query the allocation which contains our stack pointer in order
-    // to discover the size of the stack
-    //
-    // FIXME: we could read stack base from the TIB, specifically the 3rd element of it.
-    type QueryT = windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION;
-    let mut mi = std::mem::MaybeUninit::<QueryT>::uninit();
-    let res = VirtualQuery(
-        psm::stack_pointer() as *const _,
-        mi.as_mut_ptr(),
-        std::mem::size_of::<QueryT>() as usize,
-    );
-    if res == 0 {
-        return None;
-    }
-    Some(mi.assume_init().AllocationBase as usize + get_thread_stack_guarantee()? + 0x1000)
+fn query_stack_bounds(sp: usize) -> Option<StackBounds> {
+    let mut memory = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
+    let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+    let memory = unsafe {
+        if VirtualQuery(sp as *const _, memory.as_mut_ptr(), size) != size {
+            return None;
+        }
+        memory.assume_init()
+    };
+
+    let low = (memory.AllocationBase as usize)
+        .checked_add(get_thread_stack_guarantee()?)?
+        .checked_add(0x1000)?;
+    let high = (memory.BaseAddress as usize).checked_add(memory.RegionSize)?;
+    Some(StackBounds { low, high })
 }

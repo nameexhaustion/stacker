@@ -34,6 +34,7 @@ extern crate psm;
 
 mod backends;
 
+#[cfg(not(all(windows, not(miri))))]
 use std::cell::Cell;
 
 /// Grows the call stack if necessary.
@@ -90,8 +91,15 @@ pub fn grow<R, F: FnOnce() -> R>(stack_size: usize, callback: F) -> R {
 /// This function will return the amount of stack space left which will be used
 /// to determine whether a stack switch should be made or not.
 pub fn remaining_stack() -> Option<usize> {
-    let current_ptr = current_stack_ptr();
-    get_stack_limit().map(|limit| current_ptr.saturating_sub(limit))
+    #[cfg(all(windows, not(miri)))]
+    {
+        backends::windows::remaining_stack()
+    }
+    #[cfg(not(all(windows, not(miri))))]
+    {
+        let current_ptr = current_stack_ptr();
+        get_stack_limit().map(|limit| current_ptr.saturating_sub(limit))
+    }
 }
 
 psm_stack_information!(
@@ -122,10 +130,13 @@ pub enum StackOrigin {
     /// The current stack pointer is in the thread's native stack.
     Native,
     /// A stack allocated by stacker and descended from the native stack.
+    ///
+    /// On Windows, the range includes reserved pages that become usable through
+    /// normal stack growth.
     Grown {
-        /// Inclusive lower address of the writable area.
+        /// Inclusive lower address of the usable stack range.
         low: usize,
-        /// Exclusive upper address of the writable area.
+        /// Exclusive upper address of the usable stack range.
         high: usize,
     },
     /// The stack pointer is outside the known bounds, the ancestry is unknown,
@@ -170,7 +181,7 @@ cfg_if! {
         fn set_active_stack(stack: Option<ActiveStack>) {
             ACTIVE_STACK.with(|active| active.set(stack));
         }
-    } else {
+    } else if #[cfg(any(not(windows), miri))] {
         thread_local! {
             static STACK_LIMIT: Cell<Option<usize>> = Cell::new(unsafe {
                 backends::guess_os_stack_limit()
@@ -190,7 +201,7 @@ cfg_if! {
     }
 }
 
-/// Classifies the current stack on glibc Linux.
+/// Classifies the current stack on glibc Linux and Windows.
 ///
 /// Returns [`StackOrigin::Unknown`] under Miri, on other platforms, or when
 /// the current stack or its ancestry cannot be identified.
@@ -199,17 +210,19 @@ pub fn stack_origin() -> StackOrigin {
     {
         let sp = current_stack_ptr();
         match get_active_stack() {
-            Some(ActiveStack { low, high, origin }) if (low..high).contains(&sp) => {
-                match origin {
-                    Origin::Native => StackOrigin::Native,
-                    Origin::Grown => StackOrigin::Grown { low, high },
-                    Origin::Unknown => StackOrigin::Unknown,
-                }
-            }
+            Some(ActiveStack { low, high, origin }) if (low..high).contains(&sp) => match origin {
+                Origin::Native => StackOrigin::Native,
+                Origin::Grown => StackOrigin::Grown { low, high },
+                Origin::Unknown => StackOrigin::Unknown,
+            },
             _ => StackOrigin::Unknown,
         }
     }
-    #[cfg(not(all(target_os = "linux", target_env = "gnu", not(miri))))]
+    #[cfg(all(windows, not(miri)))]
+    {
+        backends::windows::stack_origin()
+    }
+    #[cfg(not(all(any(windows, all(target_os = "linux", target_env = "gnu")), not(miri))))]
     {
         StackOrigin::Unknown
     }

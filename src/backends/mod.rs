@@ -4,7 +4,6 @@ cfg_if! {
         pub use fallback::guess_os_stack_limit;
     } else if #[cfg(windows)] {
         pub(crate) mod windows;
-        pub use windows::guess_os_stack_limit;
     } else if #[cfg(any(
         target_os = "linux",
         target_os = "solaris",
