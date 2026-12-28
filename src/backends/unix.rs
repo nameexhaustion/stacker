@@ -1,15 +1,31 @@
 #[cfg(any(target_os = "freebsd", target_os = "dragonfly", target_os = "illumos"))]
 use libc::pthread_attr_get_np as get_attr;
-#[cfg(any(target_os = "linux", target_os = "solaris", target_os = "netbsd", target_os = "haiku"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "solaris",
+    target_os = "netbsd",
+    target_os = "haiku"
+))]
 use libc::pthread_getattr_np as get_attr;
 
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub unsafe fn guess_os_stack_limit() -> Option<usize> {
+    pthread_stack().map(|(low, _)| low)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub unsafe fn guess_os_stack_bounds() -> Option<(usize, usize)> {
+    let (low, size) = pthread_stack()?;
+    Some((low, low.checked_add(size)?))
+}
+
+unsafe fn pthread_stack() -> Option<(usize, usize)> {
     let mut attr = PthreadAttr::new()?;
     (get_attr(libc::pthread_self(), &mut attr.0) == 0).then_some(())?;
     let mut stackaddr = std::ptr::null_mut();
     let mut stacksize = 0;
     (libc::pthread_attr_getstack(&attr.0, &mut stackaddr, &mut stacksize) == 0).then_some(())?;
-    Some(stackaddr as usize)
+    Some((stackaddr as usize, stacksize))
 }
 
 struct PthreadAttr(libc::pthread_attr_t);

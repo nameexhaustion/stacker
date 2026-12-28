@@ -1,9 +1,15 @@
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+use crate::{get_active_stack, set_active_stack, ActiveStack};
+#[cfg(not(all(target_os = "linux", target_env = "gnu", not(miri))))]
 use crate::{get_stack_limit, set_stack_limit};
 
 pub struct StackRestoreGuard {
     mapping: *mut u8,
     size_with_guard: usize,
     page_size: usize,
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    old_stack: Option<ActiveStack>,
+    #[cfg(not(all(target_os = "linux", target_env = "gnu", not(miri))))]
     old_stack_limit: Option<usize>,
 }
 
@@ -42,6 +48,9 @@ impl StackRestoreGuard {
                 mapping: new_stack as *mut u8,
                 page_size,
                 size_with_guard,
+                #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+                old_stack: get_active_stack(),
+                #[cfg(not(all(target_os = "linux", target_env = "gnu", not(miri))))]
                 old_stack_limit: get_stack_limit(),
             };
             // We leave two guard pages without read/write access in our allocation.
@@ -95,6 +104,9 @@ impl Drop for StackRestoreGuard {
             // Perhaps a debug_assertion?
             libc::munmap(self.mapping as *mut std::ffi::c_void, self.size_with_guard);
         }
+        #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+        set_active_stack(self.old_stack);
+        #[cfg(not(all(target_os = "linux", target_env = "gnu", not(miri))))]
         set_stack_limit(self.old_stack_limit);
     }
 }

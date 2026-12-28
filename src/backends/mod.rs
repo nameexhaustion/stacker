@@ -15,6 +15,9 @@ cfg_if! {
         target_os = "illumos"
     ))] {
         mod unix;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        pub use unix::guess_os_stack_bounds;
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         pub use unix::guess_os_stack_limit;
     } else if #[cfg(target_os = "openbsd")] {
         mod openbsd;

@@ -116,21 +116,103 @@ psm_stack_information!(
     }
 );
 
-thread_local! {
-    static STACK_LIMIT: Cell<Option<usize>> = Cell::new(unsafe {
-        backends::guess_os_stack_limit()
-    })
+/// Identifies the current stack and its ancestry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StackOrigin {
+    /// The current stack pointer is in the thread's native stack.
+    Native,
+    /// A stack allocated by stacker and descended from the native stack.
+    Grown {
+        /// Inclusive lower address of the writable area.
+        low: usize,
+        /// Exclusive upper address of the writable area.
+        high: usize,
+    },
+    /// The stack pointer is outside the known bounds, the ancestry is unknown,
+    /// or classification is unavailable.
+    Unknown,
 }
 
-#[inline(always)]
-fn get_stack_limit() -> Option<usize> {
-    STACK_LIMIT.with(|s| s.get())
+cfg_if! {
+    if #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))] {
+        #[derive(Clone, Copy)]
+        enum Origin {
+            Native,
+            Grown,
+            Unknown,
+        }
+
+        #[derive(Clone, Copy)]
+        struct ActiveStack {
+            low: usize,
+            high: usize,
+            origin: Origin,
+        }
+
+        thread_local! {
+            static ACTIVE_STACK: Cell<Option<ActiveStack>> = Cell::new(
+                unsafe { backends::guess_os_stack_bounds() }
+                    .map(|(low, high)| ActiveStack { low, high, origin: Origin::Native })
+            );
+        }
+
+        #[inline(always)]
+        fn get_stack_limit() -> Option<usize> {
+            get_active_stack().map(|stack| stack.low)
+        }
+
+        #[inline(always)]
+        fn get_active_stack() -> Option<ActiveStack> {
+            ACTIVE_STACK.with(Cell::get)
+        }
+
+        #[allow(unused)]
+        fn set_active_stack(stack: Option<ActiveStack>) {
+            ACTIVE_STACK.with(|active| active.set(stack));
+        }
+    } else {
+        thread_local! {
+            static STACK_LIMIT: Cell<Option<usize>> = Cell::new(unsafe {
+                backends::guess_os_stack_limit()
+            })
+        }
+
+        #[inline(always)]
+        fn get_stack_limit() -> Option<usize> {
+            STACK_LIMIT.with(|s| s.get())
+        }
+
+        #[inline(always)]
+        #[allow(unused)]
+        fn set_stack_limit(l: Option<usize>) {
+            STACK_LIMIT.with(|s| s.set(l))
+        }
+    }
 }
 
-#[inline(always)]
-#[allow(unused)]
-fn set_stack_limit(l: Option<usize>) {
-    STACK_LIMIT.with(|s| s.set(l))
+/// Classifies the current stack on glibc Linux.
+///
+/// Returns [`StackOrigin::Unknown`] under Miri, on other platforms, or when
+/// the current stack or its ancestry cannot be identified.
+pub fn stack_origin() -> StackOrigin {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    {
+        let sp = current_stack_ptr();
+        match get_active_stack() {
+            Some(ActiveStack { low, high, origin }) if (low..high).contains(&sp) => {
+                match origin {
+                    Origin::Native => StackOrigin::Native,
+                    Origin::Grown => StackOrigin::Grown { low, high },
+                    Origin::Unknown => StackOrigin::Unknown,
+                }
+            }
+            _ => StackOrigin::Unknown,
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu", not(miri))))]
+    {
+        StackOrigin::Unknown
+    }
 }
 
 psm_stack_manipulation! {
@@ -146,7 +228,11 @@ psm_stack_manipulation! {
         use stack_restore_guard::StackRestoreGuard;
 
         fn _grow(requested_stack_size: usize, callback: &mut dyn FnMut()) {
-            // Other than that this code has no meaningful gotchas.
+            #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+            let origin = match stack_origin() {
+                StackOrigin::Native | StackOrigin::Grown { .. } => Origin::Grown,
+                StackOrigin::Unknown => Origin::Unknown,
+            };
             unsafe {
                 // We use a guard pattern to ensure we deallocate the allocated stack when we leave
                 // this function and also try to uphold various safety invariants required by `psm`
@@ -156,6 +242,13 @@ psm_stack_manipulation! {
                 let guard = StackRestoreGuard::new(requested_stack_size);
                 let (stack_base, allocated_stack_size) = guard.stack_area();
                 debug_assert!(allocated_stack_size >= requested_stack_size);
+                #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+                set_active_stack(Some(ActiveStack {
+                    low: stack_base as usize,
+                    high: stack_base as usize + allocated_stack_size,
+                    origin,
+                }));
+                #[cfg(not(all(target_os = "linux", target_env = "gnu", not(miri))))]
                 set_stack_limit(Some(stack_base as usize));
                 let panic = psm::on_stack(stack_base, allocated_stack_size, move || {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).err()
