@@ -36,33 +36,62 @@ pub fn guess_os_stack_bounds() -> Option<(usize, usize, usize)> {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[cold]
 pub fn mapped_stack_low(low: usize, high: usize) -> Option<usize> {
-    let maps = std::fs::File::open("/proc/self/maps").ok()?;
-    find_stack_mapping(std::io::BufReader::new(maps), low, high)
+    unsafe {
+        // Stack discovery can run inside a Rust global allocator.
+        let maps = libc::fopen(
+            b"/proc/self/maps\0".as_ptr().cast(),
+            b"re\0".as_ptr().cast(),
+        );
+        if maps.is_null() {
+            return None;
+        }
+        let result = find_stack_mapping(maps, low, high);
+        libc::fclose(maps);
+        result
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn find_stack_mapping(mut maps: impl std::io::BufRead, low: usize, high: usize) -> Option<usize> {
+unsafe fn find_stack_mapping(maps: *mut libc::FILE, low: usize, high: usize) -> Option<usize> {
     let anchor = high.checked_sub(1)?;
     if anchor < low {
         return None;
     }
 
-    let mut line = Vec::new();
-    while maps.read_until(b'\n', &mut line).ok()? != 0 {
-        let mut fields = line.split(|byte| byte.is_ascii_whitespace());
-        let mut bounds = fields.next()?.split(|&byte| byte == b'-');
-        let start = parse_address(bounds.next()?)?;
-        let end = parse_address(bounds.next()?)?;
-        if start >= end || bounds.next().is_some() || start > anchor {
-            return None;
+    let mut line = std::ptr::null_mut();
+    let mut capacity = 0;
+    let result = loop {
+        let len = libc::getline(&mut line, &mut capacity, maps);
+        if len <= 0 {
+            break None;
+        }
+        let bytes = std::slice::from_raw_parts(line.cast::<u8>(), len as usize);
+        let (start, end, writable) = match parse_mapping(bytes) {
+            Some(mapping) => mapping,
+            None => break None,
+        };
+        if start > anchor {
+            break None;
         }
         if anchor < end {
-            let perms = fields.find(|field| !field.is_empty())?;
-            return (perms.len() == 4 && perms[1] == b'w').then_some(start.max(low));
+            break writable.then_some(start.max(low));
         }
-        line.clear();
+    };
+    libc::free(line.cast());
+    result
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn parse_mapping(line: &[u8]) -> Option<(usize, usize, bool)> {
+    let mut fields = line.split(|byte| byte.is_ascii_whitespace());
+    let mut bounds = fields.next()?.split(|&byte| byte == b'-');
+    let start = parse_address(bounds.next()?)?;
+    let end = parse_address(bounds.next()?)?;
+    let perms = fields.find(|field| !field.is_empty())?;
+    if start >= end || bounds.next().is_some() || perms.len() != 4 {
+        return None;
     }
-    None
+    Some((start, end, perms[1] == b'w'))
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -78,7 +107,20 @@ fn parse_address(bytes: &[u8]) -> Option<usize> {
 
 #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 mod tests {
-    use super::find_stack_mapping;
+    fn find_stack_mapping(maps: &[u8], low: usize, high: usize) -> Option<usize> {
+        let mut buffer = maps.to_vec();
+        unsafe {
+            let maps = libc::fmemopen(
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                b"r\0".as_ptr().cast(),
+            );
+            assert!(!maps.is_null());
+            let result = super::find_stack_mapping(maps, low, high);
+            libc::fclose(maps);
+            result
+        }
+    }
 
     #[test]
     fn mapping_is_anchored_at_the_last_byte_of_the_pthread_range() {

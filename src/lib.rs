@@ -167,23 +167,28 @@ cfg_if! {
         }
 
         thread_local! {
-            static ACTIVE_STACK: Cell<Option<ActiveStack>> = Cell::new(
-                backends::guess_os_stack_bounds()
-                    .map(|(low, high, mapped_low)| ActiveStack {
-                        low,
-                        high,
-                        origin: Origin::Native { mapped_low },
-                    })
-            );
+            static ACTIVE_STACK: Cell<Option<ActiveStack>> = const { Cell::new(None) };
         }
 
         #[inline(always)]
         fn get_active_stack_at(sp: usize) -> Option<ActiveStack> {
-            let stack = get_active_stack().filter(|stack| (stack.low..stack.high).contains(&sp))?;
+            let stack = get_active_stack().or_else(init_native_stack)?;
+            if !(stack.low..stack.high).contains(&sp) {
+                return None;
+            }
             match stack.origin {
                 Origin::Native { mapped_low } if sp < mapped_low => refresh_native_stack(stack, sp),
                 _ => Some(stack),
             }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn init_native_stack() -> Option<ActiveStack> {
+            let (low, high, mapped_low) = backends::guess_os_stack_bounds()?;
+            let stack = ActiveStack { low, high, origin: Origin::Native { mapped_low } };
+            set_active_stack(Some(stack));
+            Some(stack)
         }
 
         #[cold]
@@ -368,7 +373,13 @@ mod tests {
         yes {
             #[test]
             fn unknown_descendant_has_remaining_stack() {
-                let previous = ACTIVE_STACK.with(|active| active.replace(None));
+                let previous = ACTIVE_STACK.with(|active| {
+                    active.replace(Some(ActiveStack {
+                        low: 0,
+                        high: 1,
+                        origin: Origin::Unknown,
+                    }))
+                });
                 let (origin, remaining) = grow(256 * 1024, || (stack_origin(), remaining_stack()));
                 set_active_stack(previous);
 
