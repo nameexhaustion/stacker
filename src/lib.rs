@@ -95,7 +95,12 @@ pub fn remaining_stack() -> Option<usize> {
     {
         backends::windows::remaining_stack()
     }
-    #[cfg(not(all(windows, not(miri))))]
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    {
+        let sp = current_stack_ptr();
+        get_active_stack_at(sp).map(|stack| sp - stack.low)
+    }
+    #[cfg(not(all(any(windows, all(target_os = "linux", target_env = "gnu")), not(miri))))]
     {
         let current_ptr = current_stack_ptr();
         get_stack_limit().map(|limit| current_ptr.saturating_sub(limit))
@@ -168,8 +173,8 @@ cfg_if! {
         }
 
         #[inline(always)]
-        fn get_stack_limit() -> Option<usize> {
-            get_active_stack().map(|stack| stack.low)
+        fn get_active_stack_at(sp: usize) -> Option<ActiveStack> {
+            get_active_stack().filter(|stack| (stack.low..stack.high).contains(&sp))
         }
 
         #[inline(always)]
@@ -209,8 +214,8 @@ pub fn stack_origin() -> StackOrigin {
     #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
     {
         let sp = current_stack_ptr();
-        match get_active_stack() {
-            Some(ActiveStack { low, high, origin }) if (low..high).contains(&sp) => match origin {
+        match get_active_stack_at(sp) {
+            Some(ActiveStack { low, high, origin }) => match origin {
                 Origin::Native => StackOrigin::Native,
                 Origin::Grown => StackOrigin::Grown { low, high },
                 Origin::Unknown => StackOrigin::Unknown,
@@ -282,5 +287,55 @@ psm_stack_manipulation! {
         }
         #[cfg(all(windows, not(miri)))]
         use backends::windows::_grow;
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu", not(miri)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_stack_bounds_are_half_open() {
+        let previous = ACTIVE_STACK.with(|active| {
+            active.replace(Some(ActiveStack {
+                low: 100,
+                high: 200,
+                origin: Origin::Unknown,
+            }))
+        });
+        let remaining = |sp| get_active_stack_at(sp).map(|stack| sp - stack.low);
+        let results = [
+            remaining(99),
+            remaining(100),
+            remaining(199),
+            remaining(200),
+        ];
+        let above_high = remaining_stack();
+        set_active_stack(Some(ActiveStack {
+            low: usize::MAX - 1,
+            high: usize::MAX,
+            origin: Origin::Unknown,
+        }));
+        let below_low = remaining_stack();
+        set_active_stack(previous);
+
+        assert_eq!(results, [None, Some(0), Some(99), None]);
+        assert_eq!(above_high, None);
+        assert_eq!(below_low, None);
+    }
+
+    psm_stack_manipulation! {
+        yes {
+            #[test]
+            fn unknown_descendant_has_remaining_stack() {
+                let previous = ACTIVE_STACK.with(|active| active.replace(None));
+                let (origin, remaining) = grow(256 * 1024, || (stack_origin(), remaining_stack()));
+                set_active_stack(previous);
+
+                assert_eq!(origin, StackOrigin::Unknown);
+                assert!(remaining.unwrap() > 0);
+            }
+        }
+        no {}
     }
 }
