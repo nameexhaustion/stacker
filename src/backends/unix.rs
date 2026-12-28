@@ -14,9 +14,85 @@ pub unsafe fn guess_os_stack_limit() -> Option<usize> {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub unsafe fn guess_os_stack_bounds() -> Option<(usize, usize)> {
-    let (low, size) = pthread_stack()?;
-    Some((low, low.checked_add(size)?))
+pub fn guess_os_stack_bounds() -> Option<(usize, usize, usize)> {
+    let (low, size) = unsafe { pthread_stack()? };
+    let high = low.checked_add(size)?;
+    if low >= high {
+        return None;
+    }
+
+    let mapped_low = unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::pid_t;
+        if tid > 0 && tid != libc::getpid() {
+            // glibc reports the fixed allocation for non-leader pthreads.
+            low
+        } else {
+            mapped_stack_low(low, high)?
+        }
+    };
+    Some((low, high, mapped_low))
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cold]
+pub fn mapped_stack_low(low: usize, high: usize) -> Option<usize> {
+    let maps = std::fs::File::open("/proc/self/maps").ok()?;
+    find_stack_mapping(std::io::BufReader::new(maps), low, high)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn find_stack_mapping(mut maps: impl std::io::BufRead, low: usize, high: usize) -> Option<usize> {
+    let anchor = high.checked_sub(1)?;
+    if anchor < low {
+        return None;
+    }
+
+    let mut line = Vec::new();
+    while maps.read_until(b'\n', &mut line).ok()? != 0 {
+        let mut fields = line.split(|byte| byte.is_ascii_whitespace());
+        let mut bounds = fields.next()?.split(|&byte| byte == b'-');
+        let start = parse_address(bounds.next()?)?;
+        let end = parse_address(bounds.next()?)?;
+        if start >= end || bounds.next().is_some() || start > anchor {
+            return None;
+        }
+        if anchor < end {
+            let perms = fields.find(|field| !field.is_empty())?;
+            return (perms.len() == 4 && perms[1] == b'w').then_some(start.max(low));
+        }
+        line.clear();
+    }
+    None
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn parse_address(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    bytes.iter().try_fold(0usize, |value, &byte| {
+        let digit = (byte as char).to_digit(16)? as usize;
+        value.checked_mul(16)?.checked_add(digit)
+    })
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests {
+    use super::find_stack_mapping;
+
+    #[test]
+    fn mapping_is_anchored_at_the_last_byte_of_the_pthread_range() {
+        let maps =
+            &b"2000-3000 rw-p 0 00:00 0 \xff\n4000-5000 rw-p 0 00:00 0\n5000-6000 r--p 0 00:00 0\n"
+                [..];
+        assert_eq!(find_stack_mapping(maps, 0x1000, 0x5000), Some(0x4000));
+        assert_eq!(find_stack_mapping(maps, 0x4500, 0x4800), Some(0x4500));
+        assert_eq!(find_stack_mapping(maps, 0x1000, 0x4000), None);
+        assert_eq!(find_stack_mapping(maps, 0x1000, 0x5001), None);
+        assert_eq!(find_stack_mapping(maps, 0x1000, 0x7000), None);
+        assert_eq!(find_stack_mapping(maps, 0x5000, 0x5000), None);
+        assert_eq!(find_stack_mapping(&b"garbage\n"[..], 0x1000, 0x5000), None);
+    }
 }
 
 unsafe fn pthread_stack() -> Option<(usize, usize)> {

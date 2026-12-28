@@ -153,13 +153,14 @@ cfg_if! {
     if #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))] {
         #[derive(Clone, Copy)]
         enum Origin {
-            Native,
+            Native { mapped_low: usize },
             Grown,
             Unknown,
         }
 
         #[derive(Clone, Copy)]
         struct ActiveStack {
+            // For the native stack, this is the pthread capacity bound.
             low: usize,
             high: usize,
             origin: Origin,
@@ -167,14 +168,34 @@ cfg_if! {
 
         thread_local! {
             static ACTIVE_STACK: Cell<Option<ActiveStack>> = Cell::new(
-                unsafe { backends::guess_os_stack_bounds() }
-                    .map(|(low, high)| ActiveStack { low, high, origin: Origin::Native })
+                backends::guess_os_stack_bounds()
+                    .map(|(low, high, mapped_low)| ActiveStack {
+                        low,
+                        high,
+                        origin: Origin::Native { mapped_low },
+                    })
             );
         }
 
         #[inline(always)]
         fn get_active_stack_at(sp: usize) -> Option<ActiveStack> {
-            get_active_stack().filter(|stack| (stack.low..stack.high).contains(&sp))
+            let stack = get_active_stack().filter(|stack| (stack.low..stack.high).contains(&sp))?;
+            match stack.origin {
+                Origin::Native { mapped_low } if sp < mapped_low => refresh_native_stack(stack, sp),
+                _ => Some(stack),
+            }
+        }
+
+        #[cold]
+        fn refresh_native_stack(mut stack: ActiveStack, sp: usize) -> Option<ActiveStack> {
+            // The anchored VMA must cover both the sampled pointer and the entire cached range.
+            let mapped_low = backends::mapped_stack_low(stack.low, stack.high)?;
+            if mapped_low > sp {
+                return None;
+            }
+            stack.origin = Origin::Native { mapped_low };
+            set_active_stack(Some(stack));
+            Some(stack)
         }
 
         #[inline(always)]
@@ -216,7 +237,7 @@ pub fn stack_origin() -> StackOrigin {
         let sp = current_stack_ptr();
         match get_active_stack_at(sp) {
             Some(ActiveStack { low, high, origin }) => match origin {
-                Origin::Native => StackOrigin::Native,
+                Origin::Native { .. } => StackOrigin::Native,
                 Origin::Grown => StackOrigin::Grown { low, high },
                 Origin::Unknown => StackOrigin::Unknown,
             },
@@ -322,6 +343,25 @@ mod tests {
         assert_eq!(results, [None, Some(0), Some(99), None]);
         assert_eq!(above_high, None);
         assert_eq!(below_low, None);
+    }
+
+    #[test]
+    fn unverified_native_gap_preserves_cached_mapping() {
+        let stack = ActiveStack {
+            low: 0x1000,
+            high: 0x5000,
+            origin: Origin::Native { mapped_low: 0x4000 },
+        };
+        let previous = ACTIVE_STACK.with(|active| active.replace(Some(stack)));
+        let remaining = |sp| get_active_stack_at(sp).map(|stack| sp - stack.low);
+        let results = [remaining(0x2000), remaining(0x4000), remaining(0x5000)];
+        let cached = ACTIVE_STACK.with(|active| active.replace(previous));
+
+        assert_eq!(results, [None, Some(0x3000), None]);
+        assert!(matches!(
+            cached.unwrap().origin,
+            Origin::Native { mapped_low: 0x4000 }
+        ));
     }
 
     psm_stack_manipulation! {

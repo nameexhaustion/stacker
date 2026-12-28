@@ -19,6 +19,10 @@ may accidentally blow the stack.
 name = "stacker"
 doctest = false
 
+[[test]]
+name = "main_thread_stack"
+harness = false
+
 [dependencies]
 cfg-if = "1.0.0"
 libc = "0.2.156"
